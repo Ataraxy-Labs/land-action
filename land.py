@@ -53,25 +53,62 @@ def slug(path):
     return re.sub(r"[^A-Za-z0-9_-]+", "-", re.sub(r"\.[^./]+$", "", path)).strip("-") or "root"
 
 
+# Options that take the next word as their value. A value is never a test path, even when it names one
+# (`--ignore tests/slow`, `--rootdir .`). Written `--opt=value` they are one word and need no entry here.
+VALUED = {
+    "pytest": {"-k", "-m", "-p", "-c", "-o", "-W", "-n", "-r", "--ignore", "--ignore-glob", "--deselect", "--rootdir",
+               "--confcutdir", "--basetemp", "--cache-dir", "--junitxml", "--junit-xml", "--maxfail", "--durations", "--tb",
+               "--capture", "--color", "--import-mode", "--override-ini", "--log-level", "--log-file", "--log-cli-level",
+               "--cov", "--cov-report", "--cov-config", "--timeout", "--dist", "--reruns", "--config-file", "--pyargs"},
+    "vitest": {"-c", "-t", "--config", "--root", "--dir", "--project", "--reporter", "--outputFile", "--testNamePattern",
+               "--testPathIgnorePatterns", "--maxWorkers", "--shard", "--environment", "--coverage.reporter"},
+}
+# Options known to take no value: anything else followed by a path is a guess, so the command runs whole.
+FLAGS = {"-q", "-qq", "-v", "-vv", "-vvv", "-x", "-s", "-l", "-ra", "-rA", "-rf", "--lf", "--ff", "--nf", "--sw",
+         "--strict-markers", "--strict-config", "--no-header", "--no-summary", "--disable-warnings", "--exitfirst",
+         "--quiet", "--verbose", "--showlocals", "--run", "--ci", "--silent", "--passWithNoTests", "--runInBand"}
+
+
 def split_files(name, cmd):
     """One command per test file (land's own split, by the runner's convention). A file that only names its own path is
     carried or rerun on its own, so a change reruns the files that can see it. Returns None when the command is not one
     this knows how to split: it then runs whole, as written."""
-    words = cmd.split()
+    import shlex
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return None  # unbalanced quotes: run it as written
     for kind, (spot, test) in TESTS.items():
         if not spot.search(cmd):
             continue
-        # the paths the command already names (directories or files); every other word is a flag or the runner itself
-        named = [w for w in words if not w.startswith("-") and os.path.exists(os.path.join(WS, w)) and w not in ("python", "python3")]
-        if any(os.path.isfile(os.path.join(WS, w)) for w in named):
+        valued, named, ignored, i = VALUED[kind], [], [], 0
+        start = next((k + 1 for k, w in enumerate(words) if spot.search(w)), len(words))  # words after the runner
+        while i < len(words):
+            w = words[i]
+            if i >= start and w.startswith("-") and "=" not in w and w not in valued and w not in FLAGS \
+                    and i + 1 < len(words) and os.path.exists(os.path.join(WS, words[i + 1])):
+                return None  # an option we do not know, followed by a path: it may be its value, so do not guess
+            if w in valued and i + 1 < len(words):
+                if w == "--ignore":
+                    ignored.append(words[i + 1].rstrip("/"))
+                i += 2
+                continue
+            if w.startswith("--ignore="):
+                ignored.append(w.split("=", 1)[1].rstrip("/"))
+            elif i >= start and not w.startswith("-") and os.path.exists(os.path.join(WS, w)):
+                named.append(i)  # a path the command names (directory or file)
+            i += 1
+        if any(os.path.isfile(os.path.join(WS, words[k])) for k in named):
             return None  # it already names its files: it runs them, whole
-        files = sorted(f for f in tracked(named) if test.search(f) and "node_modules/" not in f)
+        under = lambda f, d: f == d or f.startswith(d + "/") if d not in ("", ".") else True
+        files = sorted(f for f in tracked([words[k] for k in named]) if test.search(f) and "node_modules/" not in f
+                       and not any(under(f, d) for d in ignored))
         if not files:
             return None
-        base = " ".join(w for w in words if w not in named)
+        base = shlex.join(w for k, w in enumerate(words) if k not in named)
         # pytest says 5 when a file holds no tests: a file with nothing to run passes
         tail = "; rc=$?; [ $rc -eq 5 ] && exit 0; exit $rc" if kind == "pytest" else ""
-        return {slug(f): f"{base} {f}{tail}" for f in files}
+        return {slug(f): f"{base} {shlex.quote(f)}{tail}" for f in files}
     if re.search(r"(^|\s)go\s+test(\s|$)", cmd) and "./..." in words:
         pkgs = sorted({os.path.dirname(f) or "." for f in tracked([]) if f.endswith("_test.go")})
         if not pkgs:
@@ -226,4 +263,5 @@ def summary(said, rc):
         print(f"  {n}: {'ran' if n in chosen else 'carried'}, {verdicts[n]}  ({why.get(n, '')})")
 
 
-{"prepare": prepare, "check": check}[sys.argv[1]]()
+if __name__ == "__main__":
+    {"prepare": prepare, "check": check}[sys.argv[1]]()
